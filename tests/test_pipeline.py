@@ -10,6 +10,10 @@ import scrape
 import sop
 import store
 from conftest import fixture_fetch
+import threading
+import time
+
+import crm as crm_module
 from normalize import name_similarity, norm_street, zip_is_swapped
 
 TODAY = "2026-12-11"
@@ -70,7 +74,7 @@ def test_unreadable_page_or_unknown_care_label_stops_the_run():
     with pytest.raises(scrape.ScrapeError, match="layout changed"):
         scrape.parse_detail("<html><body>maintenance</body></html>", "some-slug")
     locations, facts = scrape.scrape(fixture_fetch)
-    locations[0]["care"] = ["Hospice"]
+    locations[0]["care"] = ["Some Brand New Service Line"]
     with pytest.raises(scrape.ScrapeError, match="CARE_MAP"):
         scrape.check_scrape(locations, facts)
 
@@ -180,8 +184,8 @@ def test_second_run_proposes_nothing_new(db, crm):
     run_and_decide(db, crm, reject_title="No longer on the website: Bellhaven of Coldwater")
     writes_after_first = len(crm.writes)
     summary = run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-12")
-    assert summary["new"] == 0
-    assert summary["proposed_today"] == 1 and summary["already_decided_skipped"] == 1   # the rejected one, not reopened
+    assert summary["new"] == 0 and summary["reopened"] == 0
+    assert summary["proposed_today"] == 1 and summary["rejected_skipped"] == 1   # the rejected one, not asked again
     assert store.list_proposals(db, ["pending"]) == []
     assert len(crm.writes) == writes_after_first      # the daily run itself never writes
 
@@ -267,7 +271,7 @@ def test_write_that_landed_but_reported_failure_clears_on_the_next_run(db, crm):
     assert store.get_proposal(db, rename["id"])["status"] == "failed"
     crm.update_account = real_update
     run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
-    assert store.get_proposal(db, rename["id"])["status"] == "superseded"     # the CRM already agrees
+    assert store.get_proposal(db, rename["id"])["status"] == "superseded"     # no write was confirmed, so not "applied"
     assert len(store.list_proposals(db, ["pending", "failed"])) == 27
 
 
@@ -319,7 +323,7 @@ def test_off_site_account_without_a_hold_is_superseded_by_the_account_at_its_add
 def test_duplicate_mark_is_refused_if_a_billing_hold_appeared_since_the_proposal(db, crm):
     run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
     dup = pending(db, "Harborview Shores of Erie")
-    crm.accounts[dup["target_account_id"]].update(lifetime_revenue=5000, outstanding_ar=100)
+    crm.accounts[dup["target_account_id"]].update(lifetime_revenue=5000, outstanding_ar=4000)
     with pytest.raises(apply.ApplyError, match="Billing hold"):
         apply.apply_proposal(db, crm, dup["id"])
     assert crm.writes == []
@@ -362,3 +366,194 @@ def test_app_approve_writes_and_reject_does_not(client, crm):
     assert crm.get_account(rename["target_account_id"])["name"] == "Bellhaven of Chagrin Falls"
     assert store.get_proposal(db, review["id"])["status"] == "rejected"
     assert client.get("/history").data.count(b"sales says still ours") == 1
+
+
+# ---------- round two: scenarios an adversarial tester broke, now fixed ----------
+
+def test_double_click_on_approve_creates_one_account_not_two(tmp_path, crm, monkeypatch):
+    path = tmp_path / "sync.db"
+    run_daily.run(db=store.connect(path), crm=crm, fetch=fixture_fetch, today=TODAY)
+    create = pending(store.connect(path), "New account: Amberly Manor")
+    # Switch off the second line of defence (the address check), so this test proves the claim alone is enough.
+    monkeypatch.setattr(apply, "_already_at_address", lambda crm, fields: time.sleep(0.2))
+    assert store.claim(store.connect(path), create["id"]) is True
+    assert store.claim(store.connect(path), create["id"]) is False          # the second click loses, every time
+    store.decide(store.connect(path), create["id"], "pending")
+    outcomes = []
+
+    def click():
+        try:
+            apply.apply_proposal(store.connect(path), crm, create["id"])
+            outcomes.append("applied")
+        except apply.ApplyError:
+            outcomes.append("refused")
+
+    threads = [threading.Thread(target=click) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(outcomes) == ["applied", "refused"]
+    assert sum(1 for w in crm.writes if w[0] == "POST") == 1
+
+
+def test_two_held_copies_never_get_a_pointer_to_an_old_record(db, crm):
+    """Two billing-hold copies at Tiffin. Pointers may only ever land on the NEW Bellhaven account."""
+    tiffin = crm.by_name("Bellhaven of Tiffin")
+    crm.accounts["CLONE1"] = {**tiffin, "account_id": "CLONE1", "name": "Tiffin Care (old copy)"}
+    run_and_decide(db, crm)                                   # day 1: creates the new account, points one copy
+    run_and_decide(db, crm)                                   # day 2: points the other copy at the new account
+    new = next(a for a in crm.list_accounts() if a["created_by_candidate"] and a["name"] == "Bellhaven of Tiffin")
+    assert crm.get_account(tiffin["account_id"])["chow_current_account"] == new["account_id"]
+    assert crm.get_account("CLONE1")["chow_current_account"] == new["account_id"]
+    tiffin_pointers = [w[2]["chow_current_account"] for w in crm.writes
+                       if w[1] in (tiffin["account_id"], "CLONE1") and "chow_current_account" in w[2]]
+    assert tiffin_pointers == [new["account_id"], new["account_id"]]          # one write each, both to the new account
+
+
+def test_two_locations_at_one_address_go_to_a_person(crm):
+    locations, _ = scrape.scrape(fixture_fetch)
+    portsmouth = next(l for l in locations if l["name"] == "Bellhaven of Portsmouth")
+    locations.append({**portsmouth, "slug": "bellhaven-portsmouth-annex", "name": "Bellhaven Portsmouth Annex"})
+    proposals, matched = propose.build_proposals(locations, crm.list_accounts(), crm.list_contacts(), TODAY)
+    about_portsmouth = [p for p in proposals if p["target_account_id"] == crm.by_name("Bellhaven of Portsmouth")["account_id"]]
+    assert [p["type"] for p in about_portsmouth] == ["NEEDS_REVIEW"] and "Annex" in about_portsmouth[0]["reason"]
+    assert not any(p["type"] == "CREATE" and "Portsmouth" in p["title"] for p in proposals)
+    assert len({p["fingerprint"] for p in proposals}) == len(proposals)
+
+
+def test_pointer_is_refused_if_its_target_went_inactive_since_the_proposal(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    dup = pending(db, "Duplicate: Kettering Care Centre")
+    survivor_id = dup["body"]["changes"]["duplicate_of_account"]["to"]
+    crm.accounts[survivor_id].update(status="Inactive", duplicate_of_account=dup["target_account_id"])
+    with pytest.raises(apply.ApplyError, match="points elsewhere"):
+        apply.apply_proposal(db, crm, dup["id"])
+    assert crm.writes == []
+
+
+def test_off_site_account_is_not_pointed_at_an_inactive_successor(crm):
+    crm.by_name("Millstone Care of Sandusky")["status"] = "Inactive"
+    _, proposals, _ = build(crm)
+    sandusky = next(p for p in proposals if p["target_account_id"] == crm.by_name("Bellhaven of Sandusky")["account_id"])
+    assert sandusky["type"] == "NEEDS_REVIEW"
+
+
+def test_applied_change_that_drifts_back_is_reopened_and_a_rejected_one_is_not(db, crm):
+    run_and_decide(db, crm, reject_title="No longer on the website: Bellhaven of Coldwater")
+    alliance = crm.by_name("Bellhaven Care Center of Alliance")
+    assert alliance["status"] == "Needs Review"
+    alliance["status"] = "Active"                              # a rep reactivates it; the site still omits it
+    summary = run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-14")
+    assert summary["reopened"] == 1 and summary["rejected_skipped"] == 1 and summary["new"] == 0
+    assert [p["title"] for p in store.list_proposals(db, ["pending"])] == ["No longer on the website: Bellhaven Care Center of Alliance"]
+
+
+def test_rejected_reparent_stays_rejected_when_an_unrelated_field_changes(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    zanesville = pending(db, "Cedar Trail of Zanesville")
+    store.decide(db, zanesville["id"], "rejected", "sales says not yet")
+    crm.accounts[zanesville["target_account_id"]]["name"] = "Bellhaven of Zanesville"      # a rep fixes the name
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-12")
+    again = [p for p in store.list_proposals(db, ["pending"]) if p["target_account_id"] == zanesville["target_account_id"]]
+    assert again == []
+
+
+def test_rejected_create_stays_rejected_when_the_site_changes_the_page_slug(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    store.decide(db, pending(db, "New account: Bellhaven of Batavia")["id"], "rejected", "not a customer")
+    locations, facts = scrape.scrape(fixture_fetch)
+    for location in locations:
+        if location["slug"] == "bellhaven-of-batavia":
+            location["slug"] = "batavia-ohio"
+    proposals, matched = propose.build_proposals(locations, crm.list_accounts(), crm.list_contacts(), "2026-12-12")
+    summary = store.save_run(db, proposals, matched, 35, 121, facts)
+    assert summary["new"] == 0 and summary["rejected_skipped"] == 1
+
+
+def test_lower_case_state_and_null_fields_do_not_break_matching(db, crm):
+    crm.by_name("Bellhaven of Portsmouth").update(billing_state="oh", note=None, lifetime_revenue=None)
+    crm.contacts[0]["name"] = None
+    summary = run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    assert summary["proposed_today"] == 28
+    assert pending(db, "Portsmouth")["type"] == "UPDATE"       # still the zip fix, not a duplicate create
+
+
+def test_bad_run_is_logged_as_aborted_and_leaves_the_queue_alone(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    crm.by_name(config.PARENT_NAME)["name"] = "Bellhaven (renamed)"
+    with pytest.raises(run_daily.RunAborted, match="not found"):
+        run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    assert store.latest_run(db)["status"] == "aborted"
+    assert len(store.list_proposals(db, ["pending"])) == 28
+
+
+def test_write_that_landed_with_a_different_read_back_is_confirmed_by_the_next_run(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    rename = pending(db, "Sunny Acres")
+    real_update = crm.update_account
+
+    def server_trims_the_note(account_id, fields):
+        saved = real_update(account_id, fields)
+        crm.accounts[account_id]["note"] = fields["note"][:20]
+        return saved
+
+    crm.update_account = server_trims_the_note
+    with pytest.raises(apply.ApplyError, match="read-back differs"):
+        apply.apply_proposal(db, crm, rename["id"])
+    assert store.get_proposal(db, rename["id"])["status"] == "failed"
+    crm.update_account = real_update
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    confirmed = store.get_proposal(db, rename["id"])
+    assert confirmed["status"] == "applied" and "Confirmed by the next run" in confirmed["decision_note"]
+
+
+def test_crm_client_helpers():
+    assert crm_module.unwrap({"data": {"account_id": "X"}}) == {"account_id": "X"}
+    assert crm_module.unwrap({"account_id": "X"}) == {"account_id": "X"}
+    assert crm_module.clean_row({"name": None, "outstanding_ar": None}) == {"name": "", "outstanding_ar": 0}
+    with pytest.raises(crm_module.CRMError, match="read-only"):
+        crm_module.CRM(token="none", read_only=True).update_account("X", {"name": "y"})
+
+
+# ---------- settings a reviewer might change live ----------
+
+def test_adding_phone_to_fix_fields_proposes_phone_fixes(crm, monkeypatch):
+    _, before, _ = build(crm)
+    monkeypatch.setattr(config, "FIX_FIELDS", ["name", "billing_zip", "care_type", "phone"])
+    _, after, _ = build(crm)
+    phone_fixes = [p for p in after if "phone" in p["changes"] and p["type"] in ("UPDATE", "REPARENT")]
+    assert not any("phone" in p["changes"] for p in before if p["type"] in ("UPDATE", "REPARENT"))
+    assert len(phone_fixes) >= 10
+    goshen = next(p for p in after if p["title"] == "Fix phone: Bellhaven of Goshen")
+    assert goshen["changes"]["phone"] == {"from": "(517) 409-8156", "to": "(330) 405-6040"}
+
+
+def test_raising_the_ar_threshold_turns_a_small_hold_into_a_direct_reparent(crm, monkeypatch):
+    monkeypatch.setattr(config, "BILLING_HOLD_AR_ABOVE", 5000)
+    _, proposals, _ = build(crm)
+    assert titles(proposals, "CHOW_CREATE") == ["Bellhaven of Tiffin"]          # AR 12,400 still holds
+    assert "Bellhaven of Marietta" in titles(proposals, "REPARENT")             # AR 3,800 no longer does
+
+
+def test_care_type_is_fixed_only_when_the_crm_value_is_not_among_the_site_offerings(crm):
+    crm.by_name("Bellhaven of Goshen")["care_type"] = "Skilled Nursing"         # site says Assisted Living
+    crm.by_name("Bellhaven Shores of Erie")["care_type"] = "Memory Care"        # site lists Assisted + Memory: fine
+    _, proposals, _ = build(crm)
+    goshen = next(p for p in proposals if p["target_account_id"] == crm.by_name("Bellhaven of Goshen")["account_id"])
+    assert goshen["changes"]["care_type"]["to"] == "Assisted Living"
+    erie_id = crm.by_name("Bellhaven Shores of Erie")["account_id"]
+    assert not any(p["target_account_id"] == erie_id for p in proposals)
+
+
+def test_matched_account_that_is_inactive_is_reactivated(crm):
+    crm.by_name("Bellhaven of Goshen")["status"] = "Inactive"
+    _, proposals, _ = build(crm)
+    goshen = next(p for p in proposals if p["target_account_id"] == crm.by_name("Bellhaven of Goshen")["account_id"])
+    assert goshen["changes"]["status"] == {"from": "Inactive", "to": "Active"}
+
+
+def test_app_survives_null_money_and_keeps_the_token_out_of_the_page(client, crm, monkeypatch):
+    monkeypatch.setattr(config, "TOKEN", "bh_SECRET_TOKEN")
+    page = client.get("/")
+    assert page.status_code == 200 and b"bh_SECRET_TOKEN" not in page.data
+    link = client.get("/crm/ABC123")
+    assert link.status_code == 302 and link.headers["Location"].endswith("/crm/bh_SECRET_TOKEN/accounts/ABC123")

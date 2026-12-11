@@ -36,7 +36,7 @@ TYPE_LABEL = {
 @app.context_processor
 def helpers():
     def crm_link(account_id):
-        return f"{config.BASE_URL}/crm/{config.TOKEN}/accounts/{account_id}"
+        return url_for("open_in_crm", account_id=account_id)     # keeps the token out of the page
     db = store.connect()
     counts = {row["status"]: row["n"] for row in
               db.execute("SELECT status, COUNT(*) n FROM proposals GROUP BY status").fetchall()}
@@ -47,8 +47,14 @@ def helpers():
 def queue():
     db = store.connect()
     proposals = store.list_proposals(db, ["pending", "failed"])
-    proposals.sort(key=lambda p: (TYPE_ORDER.index(p["type"]), p["title"]))
+    proposals.sort(key=lambda p: (TYPE_ORDER.index(p["type"]) if p["type"] in TYPE_ORDER else 99, p["title"]))
     return render_template("queue.html", proposals=proposals, page="queue")
+
+
+@app.get("/crm/<account_id>")
+def open_in_crm(account_id):
+    """Open an account in the CRM browser. The redirect happens here so the token never sits in the page."""
+    return redirect(f"{config.BASE_URL}/crm/{config.TOKEN}/accounts/{account_id}")
 
 
 @app.get("/matched")
@@ -91,9 +97,9 @@ def reject(proposal_id):
 def run_now():
     try:
         summary = run_daily.run()
-        flash(f"Pipeline ran: {summary['new']} new proposals, "
-              f"{summary['already_decided_skipped']} already decided and skipped.", "ok")
-    except run_daily.CANNOT_TRUST_RUN as error:
+        flash(f"Pipeline ran: {summary['new']} new proposals, {summary['reopened']} re-opened, "
+              f"{summary['rejected_skipped']} rejected earlier and not asked again.", "ok")
+    except run_daily.RunAborted as error:
         flash(f"Pipeline aborted, nothing proposed: {error}", "error")
     return redirect(url_for("queue"))
 

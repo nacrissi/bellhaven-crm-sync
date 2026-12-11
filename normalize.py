@@ -28,6 +28,15 @@ def zip_is_swapped(a, b):
     return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
 
 
+def norm_state(state):
+    return (state or "").strip().upper()
+
+
+def address_key(street, state, zip_code):
+    """One comparable value for 'the same place'. Used wherever two records are tested for the same address."""
+    return (norm_street(street), norm_state(state), norm_zip(zip_code))
+
+
 def norm_phone(phone):
     return re.sub(r"\D", "", phone or "")[-10:]
 

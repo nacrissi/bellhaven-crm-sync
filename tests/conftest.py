@@ -75,6 +75,15 @@ class FakeCRM:
         return found[0]
 
 
+@pytest.fixture(autouse=True)
+def pinned_rules(monkeypatch):
+    """Tests pin the rule settings they were written for, so a live change to config.py does not break them.
+    A test that wants a different setting sets it itself."""
+    import config
+    monkeypatch.setattr(config, "FIX_FIELDS", ["name", "billing_zip", "care_type"])
+    monkeypatch.setattr(config, "BILLING_HOLD_AR_ABOVE", 0)
+
+
 @pytest.fixture
 def crm():
     return FakeCRM()

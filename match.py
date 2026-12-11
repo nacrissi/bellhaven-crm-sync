@@ -4,13 +4,13 @@ Rule one: the ADDRESS is the key. A name alone never makes a match, because
 operators reuse names ("Amberly Manor" exists in two states).
 """
 import config
-from normalize import (is_po_box, name_similarity, norm_city, norm_phone, norm_street, norm_zip,
+from normalize import (is_po_box, name_similarity, norm_city, norm_phone, norm_state, norm_street, norm_zip,
                        zip_is_swapped)
 
 
 def signals_for(location, account, contacts):
     """Every piece of evidence for one location/account pair, in plain values."""
-    same_state = account["billing_state"] == location["state"]
+    same_state = norm_state(account["billing_state"]) == norm_state(location["state"])
     if is_po_box(account["billing_street"]):
         street = "po_box"
     elif same_state and norm_street(account["billing_street"]) == norm_street(location["street"]):
@@ -25,13 +25,13 @@ def signals_for(location, account, contacts):
     else:
         zip_code = "different"
 
-    admin = location["administrator"].lower()
+    admin = location["administrator"].strip().lower()
     return {
         "street": street,
         "zip": zip_code,
         "city": same_state and norm_city(account["billing_city"]) == norm_city(location["city"]),
         "phone": bool(norm_phone(location["phone"])) and norm_phone(location["phone"]) == norm_phone(account["phone"]),
-        "administrator": bool(admin) and any(c["name"].lower() == admin for c in contacts),
+        "administrator": bool(admin) and any(c["name"].strip().lower() == admin for c in contacts),
         "name_similarity": name_similarity(location["name"], account["name"]),
     }
 

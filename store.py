@@ -24,11 +24,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
 """
 # Proposal status
 #   pending    waiting for a reviewer
-#   applied    approved and written to the CRM        (decided: never proposed again)
-#   rejected   reviewer said no                       (decided: never proposed again)
-#   failed     approved, but the write did not land   (stays in the queue; retry or re-run)
-#   superseded the pipeline stopped proposing it      (comes back as pending if the facts return)
-DECIDED = ("applied", "rejected")
+#   applying   an approve is in flight (claimed, so a double-click cannot write twice)
+#   failed     approved, but the write did not land; stays in the queue
+#   applied    approved and written to the CRM
+#   rejected   reviewer said no. Never proposed again.
+#   superseded the pipeline stopped proposing it before anyone decided
+OPEN = ("pending", "applying", "failed")
 
 
 def now():
@@ -58,37 +59,56 @@ def record_failed_run(db, message):
 def save_run(db, proposals, matched_rows, site_count, account_count, facts):
     """Store one pipeline run. Returns a summary dict.
 
-    - new fingerprint                  -> inserted as pending
-    - already applied or rejected      -> left alone (a decided proposal is never reopened)
-    - pending, failed or superseded    -> back to pending with today's evidence and "before" values
-    - open but not proposed today      -> superseded (the facts behind it changed)
+    For each proposal built today:
+      - never seen                     -> queued as pending
+      - rejected before                -> skipped. A rejected decision is never asked again.
+      - applied before, proposed again -> re-opened: the CRM no longer agrees with what was applied
+      - open or superseded             -> pending, with today's evidence and "before" values
+    Open proposals that were NOT built today:
+      - a write was sent and succeeded -> applied (the CRM now agrees; only the read-back had failed)
+      - otherwise                      -> superseded (the facts behind it changed)
     """
     cursor = db.execute("INSERT INTO runs (started_at, status) VALUES (?, 'running')", (now(),))
-    run_id, new, decided = cursor.lastrowid, 0, 0
+    run_id, new, skipped, reopened = cursor.lastrowid, 0, 0, 0
     for proposal in proposals:
-        existing = db.execute("SELECT id, status FROM proposals WHERE fingerprint=?", (proposal["fingerprint"],)).fetchone()
-        if existing and existing["status"] in DECIDED:
-            decided += 1
-            db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
-        elif existing:
-            db.execute("UPDATE proposals SET body=?, status='pending', decision_note=NULL, last_seen_run=? WHERE id=?",
-                       (json.dumps(proposal), run_id, existing["id"]))
-        else:
+        existing = db.execute("SELECT id, status, decided_at FROM proposals WHERE fingerprint=?",
+                              (proposal["fingerprint"],)).fetchone()
+        if not existing:
             new += 1
             db.execute(
                 "INSERT INTO proposals (fingerprint, type, title, target_account_id, site_slug, body, status, "
                 "first_run, last_seen_run) VALUES (?,?,?,?,?,?, 'pending', ?, ?)",
                 (proposal["fingerprint"], proposal["type"], proposal["title"], proposal["target_account_id"],
                  proposal["site_slug"], json.dumps(proposal), run_id, run_id))
-    db.execute("UPDATE proposals SET status='superseded' WHERE status IN ('pending', 'failed') AND last_seen_run<?",
-               (run_id,))
+        elif existing["status"] == "rejected":
+            skipped += 1
+            db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
+        else:
+            note = None
+            if existing["status"] == "applied":
+                reopened += 1
+                note = f"Re-opened: this was applied on {existing['decided_at']}, but the CRM no longer agrees."
+            db.execute("UPDATE proposals SET title=?, body=?, status='pending', decision_note=?, last_seen_run=? "
+                       "WHERE id=?", (proposal["title"], json.dumps(proposal), note, run_id, existing["id"]))
+
+    marks = ",".join("?" * len(OPEN))
+    for row in db.execute(f"SELECT id FROM proposals WHERE status IN ({marks}) AND last_seen_run<?",
+                          (*OPEN, run_id)).fetchall():
+        last_write = db.execute("SELECT ok FROM audit_log WHERE proposal_id=? ORDER BY id DESC LIMIT 1",
+                                (row["id"],)).fetchone()
+        if last_write and last_write["ok"]:
+            db.execute("UPDATE proposals SET status='applied', decided_at=?, decision_note=? WHERE id=?",
+                       (now(), "Confirmed by the next run: the write landed and the CRM now agrees.", row["id"]))
+        else:
+            db.execute("UPDATE proposals SET status='superseded' WHERE id=?", (row["id"],))
+
     detail = {"facts": facts, "matched": matched_rows}
     db.execute("UPDATE runs SET status='ok', site_count=?, account_count=?, proposed=?, new_proposals=?, "
                "already_decided=?, detail=? WHERE id=?",
-               (site_count, account_count, len(proposals), new, decided, json.dumps(detail), run_id))
+               (site_count, account_count, len(proposals), new, skipped, json.dumps(detail), run_id))
     db.commit()
     return {"run_id": run_id, "site_locations": site_count, "crm_accounts": account_count,
-            "proposed_today": len(proposals), "new": new, "already_decided_skipped": decided}
+            "proposed_today": len(proposals), "new": new, "reopened": reopened, "rejected_skipped": skipped}
 
 
 def load(row):
@@ -107,6 +127,14 @@ def list_proposals(db, statuses):
     marks = ",".join("?" * len(statuses))
     rows = db.execute(f"SELECT * FROM proposals WHERE status IN ({marks}) ORDER BY type, title", statuses).fetchall()
     return [load(r) for r in rows]
+
+
+def claim(db, proposal_id):
+    """Take a proposal for applying. Atomic: of two clicks at the same moment, exactly one wins."""
+    cursor = db.execute("UPDATE proposals SET status='applying' WHERE id=? AND status IN ('pending', 'failed')",
+                        (proposal_id,))
+    db.commit()
+    return cursor.rowcount == 1
 
 
 def decide(db, proposal_id, status, note="", result=None):

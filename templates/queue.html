@@ -3,7 +3,7 @@
   {% if not proposals %}
     <div class="empty">
       <p><b>Nothing to review.</b></p>
-      <p>{% if run %}Every proposal has been decided, and the last run found nothing new.{% else %}Press "Run pipeline now" to scrape the site and build the queue.{% endif %}</p>
+      <p>{% if run and run.status == 'ok' %}Every proposal has been decided, and the last run found nothing new.{% elif run %}<span class="no">The last run was aborted and proposed nothing: {{ run.detail }}</span>{% else %}Press "Run pipeline now" to scrape the site and build the queue.{% endif %}</p>
     </div>
   {% else %}
     <p class="muted">{{ proposals|length }} proposed changes. Nothing is written to the CRM until you approve it here.</p>

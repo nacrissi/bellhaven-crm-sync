@@ -6,11 +6,13 @@ SOP: when an account needs a different parent, check lifetime_revenue and outsta
         and set chow_current_account on the OLD account to that account's id.
   - no revenue history, or no outstanding AR -> re-parent the existing account directly.
 """
+import config
 
 
 def has_billing_hold(account):
     """True when billing needs this account preserved exactly as it is."""
-    return (account.get("lifetime_revenue") or 0) > 0 and (account.get("outstanding_ar") or 0) > 0
+    revenue, ar = account.get("lifetime_revenue") or 0, account.get("outstanding_ar") or 0
+    return revenue > 0 and ar > config.BILLING_HOLD_AR_ABOVE
 
 
 def plan_parent_change(account):

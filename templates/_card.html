@@ -3,20 +3,20 @@
 
 {% macro account_line(a) %}
   <a href="{{ crm_link(a.account_id) }}" target="_blank">{{ a.name }}</a>
-  <span class="muted small">· {{ a.parent_name or 'no parent' }} · {{ a.billing_street }}, {{ a.billing_city }}, {{ a.billing_state }} {{ a.billing_zip }} · {{ a.status }} · revenue ${{ '{:,.0f}'.format(a.lifetime_revenue) }} · AR ${{ '{:,.0f}'.format(a.outstanding_ar) }}</span>
+  <span class="muted small">· {{ a.parent_name or 'no parent' }} · {{ a.billing_street }}, {{ a.billing_city }}, {{ a.billing_state }} {{ a.billing_zip }} · {{ a.status }} · revenue ${{ '{:,.0f}'.format(a.lifetime_revenue or 0) }} · AR ${{ '{:,.0f}'.format(a.outstanding_ar or 0) }}</span>
 {% endmacro %}
 
 {% macro card(p, decidable) %}
 {% set b = p.body %}{% set e = b.evidence %}
 <div class="card" id="p{{ p.id }}">
   <div class="row">
-    <span class="badge">{{ type_label[b.type] }}</span>
+    <span class="badge">{{ type_label.get(b.type, b.type) }}</span>
     <span class="badge {{ b.confidence }}">{{ b.confidence }} confidence</span>
     {% if p.status != 'pending' %}<span class="badge {{ p.status }}">{{ p.status }}{% if p.decided_at %} · {{ p.decided_at }}{% endif %}</span>{% endif %}
   </div>
   <h2>{{ b.title }}</h2>
   <p class="reason">{{ b.reason }}</p>
-  {% if p.status == 'failed' %}<p class="no">Last attempt failed: {{ p.decision_note }}</p>{% endif %}
+  {% if p.status == 'failed' %}<p class="no">Last attempt failed: {{ p.decision_note }}</p>{% elif p.decision_note and p.status in ('pending', 'applied') %}<p class="meh">{{ p.decision_note }}</p>{% endif %}
   {% if p.status == 'rejected' and p.decision_note %}<p class="muted">Reject note: {{ p.decision_note }}</p>{% endif %}
 
   <h3>Proposed change</h3>
@@ -80,7 +80,7 @@
 
   {% if decidable %}
   <div class="actions">
-    <form method="post" action="{{ url_for('approve', proposal_id=p.id) }}"><input type="hidden" name="token" value="{{ form_token }}"><button class="approve">Approve and write to CRM</button></form>
+    <form method="post" action="{{ url_for('approve', proposal_id=p.id) }}"><input type="hidden" name="token" value="{{ form_token }}"><button class="approve" onclick="this.form.submit(); this.disabled=true; this.textContent='Writing…'; return false;">Approve and write to CRM</button></form>
     <form method="post" action="{{ url_for('reject', proposal_id=p.id) }}" class="row"><input type="hidden" name="token" value="{{ form_token }}">
       <input type="text" name="note" placeholder="Why reject? (optional)">
       <button class="reject">Reject</button>

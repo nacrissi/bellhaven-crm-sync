@@ -27,6 +27,13 @@ DB_PATH = Path(os.environ.get("BELLHAVEN_DB", ROOT / "data" / "sync.db"))
 # The parent account every website location should sit under.
 PARENT_NAME = "Bellhaven Senior Living (Parent Account)"
 
+# Fields the pipeline proposes to fix when the website and the CRM disagree.
+# Phone is collected and shown as evidence. Add "phone" here to also propose phone fixes.
+FIX_FIELDS = ["name", "billing_zip", "care_type"]
+
+# The billing SOP: revenue history AND outstanding AR above this amount = billing hold (see sop.py).
+BILLING_HOLD_AR_ABOVE = 0
+
 # Website care label -> CRM care_type.
 CARE_MAP = {
     "Assisted Living": "Assisted Living",
@@ -62,4 +69,3 @@ PO_BOX_NAME_SIMILARITY = 0.8
 # Scrape safety: abort if today's scrape has fewer than this share of the last good run.
 MIN_SCRAPE_RATIO = 0.8
 
-# The billing SOP itself (revenue history AND open AR = do not change the parent) lives in sop.py.

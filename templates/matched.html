@@ -11,7 +11,7 @@
         <td class="small">{{ r.reason or '' }}</td>
         <td>{% if r.signals %}{{ '✓' if r.signals.phone else '·' }}{% endif %}</td>
         <td>{% if r.signals %}{{ '✓' if r.signals.administrator else '·' }}{% endif %}</td>
-        <td>{% if r.actions %}{% for a in r.actions %}<span class="badge">{{ type_label[a] }}</span> {% endfor %}{% else %}<span class="yes">clean match, no action</span>{% endif %}</td>
+        <td>{% if r.actions %}{% for a in r.actions %}<span class="badge">{{ type_label.get(a, a) }}</span> {% endfor %}{% else %}<span class="yes">clean match, no action</span>{% endif %}</td>
       </tr>
     {% endfor %}
   </table>
