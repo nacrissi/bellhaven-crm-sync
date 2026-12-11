@@ -36,6 +36,11 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
 
 
+def precise_now():
+    """To the microsecond. Used where order matters: was a decision made before or after a run read the CRM?"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
+
+
 def connect(path=None):
     path = path or config.DB_PATH
     if str(path) != ":memory:":
@@ -56,14 +61,16 @@ def record_failed_run(db, message):
     db.commit()
 
 
-def save_run(db, proposals, matched_rows, site_count, account_count, facts, is_in_crm=lambda proposal: False):
+def save_run(db, proposals, matched_rows, site_count, account_count, facts, is_in_crm=lambda proposal: False,
+             snapshot_at=None):
     """Store one pipeline run. Returns a summary dict.
 
     For each proposal built today:
       - never seen                     -> queued as pending
       - rejected before                -> skipped. A rejected decision is never asked again.
       - applied before, proposed again -> re-opened: the CRM no longer agrees with what was applied
-      - an approve is in flight        -> left alone. A run must never hand it out a second time.
+      - an approve is in flight, or finished after this run read the CRM (snapshot_at)
+                                       -> left alone. A run must never hand it out a second time.
       - open or superseded             -> pending, with today's evidence and "before" values
     Open proposals that were NOT built today:
       - a write was sent, and the CRM now shows every value it would write -> applied
@@ -84,13 +91,16 @@ def save_run(db, proposals, matched_rows, site_count, account_count, facts, is_i
         elif existing["status"] == "rejected":
             skipped += 1
             db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
-        elif existing["status"] == "applying":
+        elif existing["status"] == "applying" or (existing["status"] == "applied" and snapshot_at
+                                                  and existing["decided_at"] >= snapshot_at):
+            # An approve is in flight, or it finished after this run read the CRM. Today's picture of this
+            # proposal is out of date, so leave it alone.
             db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
         else:
             note = None
             if existing["status"] == "applied":
                 reopened += 1
-                note = f"Re-opened: this was applied on {existing['decided_at']}, but the CRM no longer agrees."
+                note = f"Re-opened: this was applied on {existing['decided_at'][:19]}Z, but the CRM no longer agrees."
             db.execute("UPDATE proposals SET title=?, body=?, status='pending', decision_note=?, last_seen_run=? "
                        "WHERE id=?", (proposal["title"], json.dumps(proposal), note, run_id, existing["id"]))
 
@@ -100,10 +110,10 @@ def save_run(db, proposals, matched_rows, site_count, account_count, facts, is_i
         wrote = db.execute("SELECT 1 FROM audit_log WHERE proposal_id=? AND ok=1", (row["id"],)).fetchone()
         if wrote and is_in_crm(load(row)):
             db.execute("UPDATE proposals SET status='applied', decided_at=?, decision_note=? WHERE id=?",
-                       (now(), "Confirmed by the next run: the write landed and the CRM now agrees.", row["id"]))
+                       (precise_now(), "Confirmed by the next run: the write landed and the CRM now agrees.", row["id"]))
         elif wrote:
             db.execute("UPDATE proposals SET status='superseded', decided_at=?, decision_note=? WHERE id=?",
-                       (now(), "A write was sent, but the CRM does not show all of it. See the audit log. "
+                       (precise_now(), "A write was sent, but the CRM does not show all of it. See the audit log. "
                                "Anything still off is proposed again.", row["id"]))
         else:
             db.execute("UPDATE proposals SET status='superseded' WHERE id=?", (row["id"],))
@@ -159,7 +169,7 @@ def rejected_fingerprints(db):
 
 def decide(db, proposal_id, status, note="", result=None):
     db.execute("UPDATE proposals SET status=?, decided_at=?, decision_note=?, result=? WHERE id=?",
-               (status, now(), note, json.dumps(result) if result is not None else None, proposal_id))
+               (status, precise_now(), note, json.dumps(result) if result is not None else None, proposal_id))
     db.commit()
 
 

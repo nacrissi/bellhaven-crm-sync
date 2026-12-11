@@ -12,7 +12,7 @@
   <div class="row">
     <span class="badge">{{ type_label.get(b.type, b.type) }}</span>
     <span class="badge {{ b.confidence }}">{{ b.confidence }} confidence</span>
-    {% if p.status != 'pending' %}<span class="badge {{ p.status }}">{{ p.status }}{% if p.decided_at %} · {{ p.decided_at }}{% endif %}</span>{% endif %}
+    {% if p.status != 'pending' %}<span class="badge {{ p.status }}">{{ p.status }}{% if p.decided_at %} · {{ p.decided_at[:19] }}Z{% endif %}</span>{% endif %}
   </div>
   <h2>{{ b.title }}</h2>
   <p class="reason">{{ b.reason }}</p>

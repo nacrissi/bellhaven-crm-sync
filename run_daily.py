@@ -21,6 +21,7 @@ class RunAborted(Exception):
 def run(db=None, crm=None, fetch=scrape.http_fetch, today=None):
     db = db or store.connect()
     crm = crm or CRM(read_only=True)                 # this job can read the CRM and nothing else
+    snapshot_at = store.precise_now()                        # approvals that finish after this are newer than our picture
     try:
         locations, facts = scrape.scrape(fetch)
         scrape.check_scrape(locations, facts, store.last_good_site_count(db))
@@ -33,7 +34,8 @@ def run(db=None, crm=None, fetch=scrape.http_fetch, today=None):
         store.record_failed_run(db, f"{type(error).__name__}: {error}")
         raise RunAborted(f"{type(error).__name__}: {error}") from error
     return store.save_run(db, proposals, matched_rows, len(locations), len(accounts), facts,
-                          is_in_crm=lambda proposal: propose.is_in_crm(proposal, accounts))
+                          is_in_crm=lambda proposal: propose.is_in_crm(proposal, accounts),
+                          snapshot_at=snapshot_at)
 
 
 if __name__ == "__main__":

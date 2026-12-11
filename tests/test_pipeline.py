@@ -676,3 +676,20 @@ def test_rejecting_a_reopened_proposal_keeps_that_it_was_once_applied(client, cr
     client.post(f"/proposal/{review['id']}/reject", data={**token, "note": "rep says leave it"})
     note = store.get_proposal(db, review["id"])["decision_note"]
     assert "this was applied on" in note and "rep says leave it" in note
+
+
+def test_approve_that_finishes_while_a_run_is_reading_is_not_reopened(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    create = pending(db, "New account: Bellhaven of Batavia")
+
+    class ApprovedMidRun:                    # the run reads the CRM, then the approve lands before the run saves
+        list_contacts = crm.list_contacts
+
+        def list_accounts(self):
+            before = crm.list_accounts()
+            apply.apply_proposal(db, crm, create["id"])
+            return before
+
+    summary = run_daily.run(db=db, crm=ApprovedMidRun(), fetch=fixture_fetch, today=TODAY)
+    assert summary["reopened"] == 0 and store.get_proposal(db, create["id"])["status"] == "applied"
+    assert run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)["reopened"] == 0
