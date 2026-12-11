@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block main %}
+  <p class="muted">Every location scraped in the last run, the CRM account it links to, and what the pipeline proposed for it.</p>
+  <div class="card">
+  <table>
+    <tr><th>Website location</th><th>CRM account</th><th>Why it matches</th><th>Phone</th><th>Admin</th><th>Proposed</th></tr>
+    {% for r in rows %}
+      <tr>
+        <td><a href="{{ r.location.url }}" target="_blank">{{ r.location.name }}</a><br><span class="muted small">{{ r.location.street }}, {{ r.location.city }}, {{ r.location.state }} {{ r.location.zip }}</span></td>
+        <td>{% if r.account %}<a href="{{ crm_link(r.account.account_id) }}" target="_blank">{{ r.account.name }}</a><br><span class="muted small">{{ r.account.parent_name or 'no parent' }}</span>{% else %}<span class="no">none</span>{% endif %}</td>
+        <td class="small">{{ r.reason or '' }}</td>
+        <td>{% if r.signals %}{{ '✓' if r.signals.phone else '·' }}{% endif %}</td>
+        <td>{% if r.signals %}{{ '✓' if r.signals.administrator else '·' }}{% endif %}</td>
+        <td>{% if r.actions %}{% for a in r.actions %}<span class="badge">{{ type_label[a] }}</span> {% endfor %}{% else %}<span class="yes">clean match, no action</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+  </table>
+  </div>
+{% endblock %}

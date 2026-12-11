@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% from "_card.html" import card with context %}
+{% block main %}
+  {% if not proposals %}
+    <div class="empty">
+      <p><b>Nothing to review.</b></p>
+      <p>{% if run %}Every proposal has been decided, and the last run found nothing new.{% else %}Press "Run pipeline now" to scrape the site and build the queue.{% endif %}</p>
+    </div>
+  {% else %}
+    <p class="muted">{{ proposals|length }} proposed changes. Nothing is written to the CRM until you approve it here.</p>
+    {% for p in proposals %}{{ card(p, true) }}{% endfor %}
+  {% endif %}
+{% endblock %}

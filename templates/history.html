@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% from "_card.html" import card with context %}
+{% block main %}
+  <h3>Audit log: every write sent to the CRM</h3>
+  <div class="card">
+    {% if audit %}
+    <table>
+      <tr><th>When (UTC)</th><th>Proposal</th><th>Call</th><th>Sent</th><th>OK</th></tr>
+      {% for a in audit %}
+        <tr><td class="small">{{ a.at }}</td><td><a href="#p{{ a.proposal_id }}">#{{ a.proposal_id }}</a></td>
+            <td class="small">{{ a.method }} {{ a.path }}</td><td class="small note">{{ a.request }}</td>
+            <td>{% if a.ok %}<span class="yes">✓</span>{% else %}<span class="no">✗ {{ a.response }}</span>{% endif %}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="muted">No writes yet.</p>{% endif %}
+  </div>
+  <h3>Decided proposals</h3>
+  {% for p in proposals %}{{ card(p, false) }}{% else %}<p class="muted">Nothing decided yet.</p>{% endfor %}
+{% endblock %}

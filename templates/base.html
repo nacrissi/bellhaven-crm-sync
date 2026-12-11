@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bellhaven CRM sync · review</title>
+<style>
+  :root { --ink:#1f2933; --muted:#667085; --line:#e4e7ec; --bg:#f7f8fa; --card:#fff; --green:#1a7f4b; --red:#b42318; --amber:#b54708; --blue:#175cd3; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:14px 28px; display:flex; gap:24px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; }
+  nav a { color:var(--muted); text-decoration:none; margin-right:18px; padding-bottom:3px; }
+  nav a.on { color:var(--ink); border-bottom:2px solid var(--ink); font-weight:600; }
+  .runinfo { margin-left:auto; color:var(--muted); font-size:13px; display:flex; gap:12px; align-items:center; }
+  main { max-width:1080px; margin:0 auto; padding:24px 28px 80px; }
+  .flash { padding:10px 14px; border-radius:6px; margin-bottom:16px; background:#ecfdf3; border:1px solid #abefc6; }
+  .flash.error { background:#fef3f2; border-color:#fecdca; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:18px 20px; margin-bottom:18px; }
+  .card h2 { font-size:16px; margin:0 0 4px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .badge { font-size:11.5px; font-weight:600; padding:2px 8px; border-radius:10px; background:#eef2f6; color:#364152; white-space:nowrap; }
+  .badge.high { background:#ecfdf3; color:var(--green); } .badge.medium { background:#fffaeb; color:var(--amber); }
+  .badge.review { background:#eff8ff; color:var(--blue); } .badge.failed { background:#fef3f2; color:var(--red); }
+  .reason { color:#364152; margin:6px 0 12px; }
+  table { border-collapse:collapse; width:100%; font-size:13.5px; margin:6px 0 12px; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:11.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
+  td.from { color:var(--red); } td.to { color:var(--green); font-weight:600; }
+  .yes { color:var(--green); font-weight:600; } .no { color:var(--red); } .meh { color:var(--amber); }
+  h3 { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:14px 0 2px; }
+  .actions { display:flex; gap:10px; align-items:center; margin-top:14px; padding-top:14px; border-top:1px solid var(--line); flex-wrap:wrap; }
+  button { font:inherit; padding:7px 16px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.approve { background:var(--green); border-color:var(--green); color:#fff; font-weight:600; }
+  button.reject { color:var(--red); border-color:#fecdca; }
+  input[type=text] { font:inherit; padding:7px 10px; border:1px solid var(--line); border-radius:6px; width:260px; }
+  a { color:var(--blue); }
+  .muted { color:var(--muted); } .small { font-size:13px; }
+  .note { white-space:pre-wrap; }
+  .empty { text-align:center; color:var(--muted); padding:60px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bellhaven CRM sync</h1>
+  <nav>
+    <a href="{{ url_for('queue') }}" class="{{ 'on' if page=='queue' }}">Review queue ({{ counts.get('pending',0) + counts.get('failed',0) }})</a>
+    <a href="{{ url_for('matched') }}" class="{{ 'on' if page=='matched' }}">All 35 locations</a>
+    <a href="{{ url_for('history') }}" class="{{ 'on' if page=='history' }}">History and audit log ({{ counts.get('applied',0) + counts.get('rejected',0) }})</a>
+  </nav>
+  <div class="runinfo">
+    {% if run %}Last run #{{ run.id }} · {{ run.started_at }} · {{ run.status }}{% if run.status=='ok' %} · {{ run.site_count }} site locations · {{ run.account_count }} CRM accounts{% endif %}{% else %}No run yet{% endif %}
+    <form method="post" action="{{ url_for('run_now') }}"><input type="hidden" name="token" value="{{ form_token }}"><button>Run pipeline now</button></form>
+  </div>
+</header>
+<main>
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+    <div class="flash {{ category }}">{{ message }}</div>
+  {% endfor %}
+  {% block main %}{% endblock %}
+</main>
+</body>
+</html>

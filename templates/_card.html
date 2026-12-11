@@ -1,0 +1,92 @@
+{# One proposal card: the change, then the evidence. Used by the queue and the history page. #}
+{% macro tick(value) %}{% if value %}<span class="yes">✓ match</span>{% else %}<span class="no">✗ differs</span>{% endif %}{% endmacro %}
+
+{% macro account_line(a) %}
+  <a href="{{ crm_link(a.account_id) }}" target="_blank">{{ a.name }}</a>
+  <span class="muted small">· {{ a.parent_name or 'no parent' }} · {{ a.billing_street }}, {{ a.billing_city }}, {{ a.billing_state }} {{ a.billing_zip }} · {{ a.status }} · revenue ${{ '{:,.0f}'.format(a.lifetime_revenue) }} · AR ${{ '{:,.0f}'.format(a.outstanding_ar) }}</span>
+{% endmacro %}
+
+{% macro card(p, decidable) %}
+{% set b = p.body %}{% set e = b.evidence %}
+<div class="card" id="p{{ p.id }}">
+  <div class="row">
+    <span class="badge">{{ type_label[b.type] }}</span>
+    <span class="badge {{ b.confidence }}">{{ b.confidence }} confidence</span>
+    {% if p.status != 'pending' %}<span class="badge {{ p.status }}">{{ p.status }}{% if p.decided_at %} · {{ p.decided_at }}{% endif %}</span>{% endif %}
+  </div>
+  <h2>{{ b.title }}</h2>
+  <p class="reason">{{ b.reason }}</p>
+  {% if p.status == 'failed' %}<p class="no">Last attempt failed: {{ p.decision_note }}</p>{% endif %}
+  {% if p.status == 'rejected' and p.decision_note %}<p class="muted">Reject note: {{ p.decision_note }}</p>{% endif %}
+
+  <h3>Proposed change</h3>
+  {% if b.type == 'CHOW_CREATE' %}
+    <table>
+      <tr><th>Step</th><th>What is written</th></tr>
+      <tr><td>1. Create</td><td>{% for f, v in b.extra.new_account.items() if f != 'note' %}<b>{{ f }}</b>: {{ v }}{{ ' · ' if not loop.last }}{% endfor %}</td></tr>
+      <tr><td>2. Point</td><td>Set <b>chow_current_account</b> on the old account to the new account's id. Nothing else on the old account changes.</td></tr>
+    </table>
+  {% else %}
+    <table>
+      <tr><th>Field</th><th>Current</th><th>Proposed</th></tr>
+      {% for field, c in b.changes.items() %}
+        <tr><td>{{ field }}</td>
+            <td class="from note">{{ c['from_name'] or c['from'] or '(empty)' }}</td>
+            <td class="to note">{{ c['to_name'] or c['to'] }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  <h3>Evidence</h3>
+  {% if e.site and e.account %}
+    {% set s = e.site %}{% set a = e.account %}{% set g = e.signals %}
+    <table>
+      <tr><th></th><th>Website (<a href="{{ s.url }}" target="_blank">page</a>)</th><th>CRM (<a href="{{ crm_link(a.account_id) }}" target="_blank">account</a>)</th><th>Signal</th></tr>
+      <tr><td>Name</td><td>{{ s.name }}</td><td>{{ a.name }}</td><td>similarity {{ g.name_similarity }} <span class="muted">(supporting only)</span></td></tr>
+      <tr><td>Street</td><td>{{ s.street }}</td><td>{{ a.billing_street }}</td><td>{% if g.street == 'same' %}<span class="yes">✓ same after normalizing</span>{% elif g.street == 'po_box' %}<span class="meh">PO Box (billing address)</span>{% else %}<span class="no">✗ differs</span>{% endif %}</td></tr>
+      <tr><td>City, state, zip</td><td>{{ s.city }}, {{ s.state }} {{ s.zip }}</td><td>{{ a.billing_city }}, {{ a.billing_state }} {{ a.billing_zip }}</td><td>{% if g.zip == 'same' %}<span class="yes">✓ match</span>{% elif g.zip == 'swapped_digits' %}<span class="meh">zip has two digits swapped</span>{% else %}<span class="no">✗ zip differs</span>{% endif %}</td></tr>
+      <tr><td>Phone</td><td>{{ s.phone }}</td><td>{{ a.phone }}</td><td>{{ tick(g.phone) }}</td></tr>
+      <tr><td>Administrator</td><td>{{ s.administrator }}</td><td class="muted">CRM contacts on this account</td><td>{% if g.administrator %}<span class="yes">✓ is a contact here</span>{% else %}<span class="muted">not among contacts</span>{% endif %}</td></tr>
+      <tr><td>Care</td><td>{{ s.care | join(', ') }}</td><td>{{ a.care_type }}</td><td></td></tr>
+      <tr><td>Parent</td><td>Bellhaven Senior Living</td><td>{{ a.parent_name or '(no parent)' }}</td><td></td></tr>
+    </table>
+    <p class="small"><b>Why this is the same place:</b> {{ e.match_reason }}.
+      {% if e.copies_at_address and e.copies_at_address > 1 %}{{ e.copies_at_address }} CRM accounts sit at this address; this one survives because it {{ e.survivor_rule }}.{% if e.weak_tie_break %} <span class="meh">No stronger signal separates the copies (no billing history, no contacts, no phone or administrator match), so this is a tie-break. Check the pick.</span>{% endif %}{% endif %}</p>
+  {% elif e.site %}
+    {% set s = e.site %}
+    <table>
+      <tr><th>Website (<a href="{{ s.url }}" target="_blank">page</a>)</th><th>CRM</th></tr>
+      <tr><td>{{ s.name }} · {{ s.street }}, {{ s.city }}, {{ s.state }} {{ s.zip }} · {{ s.care | join(', ') }} · {{ s.phone }} · Administrator {{ s.administrator }}<br><span class="muted small">First linked from {{ s.found_on }}</span></td>
+          <td>No account at this street address in any of the CRM accounts.</td></tr>
+    </table>
+  {% elif e.account %}
+    <p class="small">{{ account_line(e.account) }}</p>
+    {% if e.off_site %}<p class="small">{{ e.off_site }}</p>{% endif %}
+  {% endif %}
+
+  {% if e.survivor %}<p class="small"><b>Surviving account:</b> {{ account_line(e.survivor) }}</p>{% endif %}
+  {% if e.sop and b.type != 'UPDATE' %}<p class="small"><b>Billing check (CHOW SOP):</b> {{ e.sop }}</p>{% endif %}
+
+  {% if e.lookalikes %}
+    <h3>Looked at and rejected</h3>
+    <table>
+      {% for l in e.lookalikes %}
+        <tr><td>{{ account_line(l.account) }}</td><td class="no">{{ l.why_rejected }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  {% if p.result %}<p class="small muted">Result: {{ p.result }}</p>{% endif %}
+
+  {% if decidable %}
+  <div class="actions">
+    <form method="post" action="{{ url_for('approve', proposal_id=p.id) }}"><input type="hidden" name="token" value="{{ form_token }}"><button class="approve">Approve and write to CRM</button></form>
+    <form method="post" action="{{ url_for('reject', proposal_id=p.id) }}" class="row"><input type="hidden" name="token" value="{{ form_token }}">
+      <input type="text" name="note" placeholder="Why reject? (optional)">
+      <button class="reject">Reject</button>
+    </form>
+    <span class="muted small">fingerprint {{ p.fingerprint }}</span>
+  </div>
+  {% endif %}
+</div>
+{% endmacro %}

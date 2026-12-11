@@ -1,0 +1,51 @@
+# Daily Bellhaven sync: scrape the website, read the CRM, queue proposals for review.
+# This job never writes to the CRM. Writes happen only when a reviewer approves in the app.
+name: daily-sync
+
+on:
+  schedule:
+    - cron: "0 12 * * *"      # every day at 12:00 UTC (6 AM Central in winter), before the sales day starts
+  workflow_dispatch: {}        # manual "Run workflow" button
+
+concurrency:
+  group: daily-sync            # never two runs at once against the same decision store
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      # The decision store (what was approved or rejected) must survive between runs,
+      # or decided items would be proposed again. Restore it before the run, save it after.
+      # LIMIT: this cache is private to the runner. Decisions made in a local review app are not
+      # visible here. Use this workflow once the store is a shared database; until then the
+      # cron entry in the README (same machine as the review app) is the working schedule.
+      - name: Restore decision store
+        uses: actions/cache/restore@v4
+        with:
+          path: data/sync.db
+          key: sync-db-${{ github.run_id }}
+          restore-keys: sync-db-
+
+      - name: Run tests (offline, no CRM access)
+        run: python -m pytest -q
+
+      - name: Scrape, match, propose
+        env:
+          BELLHAVEN_TOKEN: ${{ secrets.BELLHAVEN_TOKEN }}
+        run: python run_daily.py     # exits 1 and proposes nothing if the scrape looks broken
+
+      - name: Save decision store
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/sync.db
+          key: sync-db-${{ github.run_id }}
