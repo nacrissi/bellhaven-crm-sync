@@ -16,7 +16,8 @@
   </div>
   <h2>{{ b.title }}</h2>
   <p class="reason">{{ b.reason }}</p>
-  {% if p.status == 'failed' %}<p class="no">Last attempt failed: {{ p.decision_note }}</p>{% elif p.decision_note and p.status in ('pending', 'applied') %}<p class="meh">{{ p.decision_note }}</p>{% endif %}
+  {% if p.status == 'applying' %}<p class="no">An approve started and has not finished. If nobody is approving this right now, the app stopped mid-write: check the audit log, then release it.</p>{% endif %}
+  {% if p.status == 'failed' %}<p class="no">Last attempt failed: {{ p.decision_note }}</p>{% elif p.decision_note and p.status in ('pending', 'applied', 'superseded') %}<p class="meh">{{ p.decision_note }}</p>{% endif %}
   {% if p.status == 'rejected' and p.decision_note %}<p class="muted">Reject note: {{ p.decision_note }}</p>{% endif %}
 
   <h3>Proposed change</h3>
@@ -80,11 +81,15 @@
 
   {% if decidable %}
   <div class="actions">
+    {% if p.status == 'applying' %}
+    <form method="post" action="{{ url_for('release', proposal_id=p.id) }}"><input type="hidden" name="token" value="{{ form_token }}"><button>Release for retry</button></form>
+    {% else %}
     <form method="post" action="{{ url_for('approve', proposal_id=p.id) }}"><input type="hidden" name="token" value="{{ form_token }}"><button class="approve" onclick="this.form.submit(); this.disabled=true; this.textContent='Writing…'; return false;">Approve and write to CRM</button></form>
     <form method="post" action="{{ url_for('reject', proposal_id=p.id) }}" class="row"><input type="hidden" name="token" value="{{ form_token }}">
       <input type="text" name="note" placeholder="Why reject? (optional)">
       <button class="reject">Reject</button>
     </form>
+    {% endif %}
     <span class="muted small">fingerprint {{ p.fingerprint }}</span>
   </div>
   {% endif %}

@@ -40,10 +40,21 @@ def _fresh_account(crm, body):
     """Re-read the target and refuse if any 'before' value moved since the proposal was made."""
     account = clean_row(crm.get_account(body["target_account_id"]))
     for field, change in body["changes"].items():
+        if field == "note":           # a note someone added since is kept, not a reason to refuse (see _fields)
+            continue
         if field in account and account[field] != change["from"]:
             raise ApplyError(f"Stale: {field} is now '{account[field]}', the proposal expected '{change['from']}'. "
                              "Run the pipeline again.")
     return account
+
+
+def _fields(body, account):
+    """The values to write. The note line is added to the note the account holds NOW."""
+    fields = {field: change["to"] for field, change in body["changes"].items()}
+    line = body["changes"].get("note", {}).get("append")
+    if line and account["note"] != body["changes"]["note"]["from"]:
+        fields["note"] = f"{account['note']}\n{line}".strip()
+    return fields
 
 
 def _check_pointer_target(crm, target_id):
@@ -77,12 +88,15 @@ def _write(db, crm, proposal_id, method, account_id, fields):
 
 def _update(db, crm, proposal_id, body):
     account = _fresh_account(crm, body)
-    fields = {field: change["to"] for field, change in body["changes"].items()}
+    fields = _fields(body, account)
     if "parent_id" in fields and sop.plan_parent_change(account) == "chow":
         raise ApplyError("Billing hold: this account now has revenue and open AR. Its parent must not change.")
     if body["type"] == "DUPLICATE" and sop.has_billing_hold(account):
         raise ApplyError("Billing hold: this account now has revenue and open AR. It must not be marked duplicate. "
                          "Run the pipeline again to get a CHOW pointer proposal.")
+    if body["type"] == "NEEDS_REVIEW" and "status" in fields and sop.has_billing_hold(account):
+        raise ApplyError("Billing hold: this account now has revenue and open AR. Its status must not change. "
+                         "Run the pipeline again.")
     if body["type"] == "CHOW_LINK" and set(fields) != {"chow_current_account"}:
         raise ApplyError("A CHOW pointer may only set chow_current_account.")
     for pointer in ("duplicate_of_account", "chow_current_account"):

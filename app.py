@@ -46,7 +46,7 @@ def helpers():
 @app.get("/")
 def queue():
     db = store.connect()
-    proposals = store.list_proposals(db, ["pending", "failed"])
+    proposals = store.list_proposals(db, ["pending", "failed", "applying"])
     proposals.sort(key=lambda p: (TYPE_ORDER.index(p["type"]) if p["type"] in TYPE_ORDER else 99, p["title"]))
     return render_template("queue.html", proposals=proposals, page="queue")
 
@@ -88,8 +88,18 @@ def reject(proposal_id):
     db = store.connect()
     proposal = store.get_proposal(db, proposal_id)
     if proposal and proposal["status"] in ("pending", "failed"):
-        store.decide(db, proposal_id, "rejected", request.form.get("note", "").strip(), proposal["result"])
+        note = request.form.get("note", "").strip()
+        if (proposal["decision_note"] or "").startswith("Re-opened"):      # keep the fact that it was once applied
+            note = f"{proposal['decision_note']} Then rejected. {note}".strip()
+        store.decide(db, proposal_id, "rejected", note, proposal["result"])
         flash("Rejected. Nothing was written, and this proposal will not come back.", "ok")
+    return redirect(url_for("queue"))
+
+
+@app.post("/proposal/<int:proposal_id>/release")
+def release(proposal_id):
+    if store.release(store.connect(), proposal_id):
+        flash("Released. It is back in the queue as failed. Check the audit log before approving again.", "ok")
     return redirect(url_for("queue"))
 
 

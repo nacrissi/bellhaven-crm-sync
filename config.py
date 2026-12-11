@@ -69,3 +69,8 @@ PO_BOX_NAME_SIMILARITY = 0.8
 # Scrape safety: abort if today's scrape has fewer than this share of the last good run.
 MIN_SCRAPE_RATIO = 0.8
 
+
+# A person's decision about which CRM account a website location is: {"website-slug": "account_id"}.
+# Use it when two locations share one address and the pipeline sends the account to Needs Review.
+# A pinned location matches only its pinned account, and no other location can match that account.
+PINNED_MATCHES = {}

@@ -17,7 +17,7 @@ import json
 import config
 import sop
 from match import find_matches
-from normalize import address_key, norm_phone, norm_zip
+from normalize import address_key, norm_name, norm_phone, norm_zip
 
 
 # ---------- small helpers ----------
@@ -39,8 +39,10 @@ def change(account, field, new_value):
 
 
 def with_note(account, changes, text):
-    """Add a dated note to a set of changes, keeping any note already on the account."""
+    """Add a dated note to a set of changes, keeping any note already on the account.
+    'append' is the new line alone: at write time it is added to whatever note the account holds by then."""
     changes.update(change(account, "note", f"{account['note']}\n{text}".strip() if account.get("note") else text))
+    changes["note"]["append"] = text
     return changes
 
 
@@ -119,6 +121,8 @@ def survivor_rules(bellhaven_id, contacts_by_account):
     return [
         ("is already under the Bellhaven parent",
          lambda m: m["account"]["parent_id"] == bellhaven_id, False),
+        ("is Active",
+         lambda m: m["account"]["status"] == "Active", False),
         ("has no billing hold, so it can be moved without touching a preserved account",
          lambda m: not sop.has_billing_hold(m["account"]), False),
         ("has billing history or contacts",
@@ -126,8 +130,6 @@ def survivor_rules(bellhaven_id, contacts_by_account):
                         or contacts_by_account.get(m["account"]["account_id"])), False),
         ("has a phone or administrator that matches the website",
          lambda m: int(m["signals"]["phone"]) + int(m["signals"]["administrator"]), False),
-        ("is Active",
-         lambda m: m["account"]["status"] == "Active", False),
         ("sits under the most recent prior owner named on the About page",
          prior_owner_recency, True),
     ]
@@ -155,15 +157,16 @@ def create_proposal(location, lookalikes, bellhaven_id, today):
                 {field: {"from": None, "to": value} for field, value in fields.items()},
                 "On the Bellhaven website, and no CRM account sits at this address.",
                 "high" if not lookalikes else "medium", evidence_for(location, None, lookalikes),
-                identity=[place(location), bellhaven_id], location=location)
+                identity=[place(location), bellhaven_id, norm_name(location["name"])], location=location)
 
 
-def update_proposal(location, account, fixes, evidence, today):
-    old_values = "; ".join(f"{field} was '{c['from']}'" for field, c in fixes.items())
-    changes = with_note(account, dict(fixes), f"[{today}] Updated from the Bellhaven website listing: {old_values}.")
-    return make("UPDATE", f"Fix {', '.join(fixes)}: {account['name']}", account["account_id"], changes,
-                "Matched by address. The website shows newer values.", "high", evidence,
-                identity=[account["account_id"], {field: c["to"] for field, c in fixes.items()}], location=location)
+def update_proposal(location, account, field, fix, evidence, today):
+    """One field per proposal, so rejecting one fix never blocks or drags along another."""
+    changes = with_note(account, {field: fix},
+                        f"[{today}] Updated from the Bellhaven website listing: {field} was '{fix['from']}'.")
+    return make("UPDATE", f"Fix {field}: {account['name']}", account["account_id"], changes,
+                "Matched by address. The website shows a newer value.", "high", evidence,
+                identity=[account["account_id"], field, fix["to"]], location=location)
 
 
 def reparent_proposal(location, account, fixes, evidence, confidence, bellhaven_id, today):
@@ -195,7 +198,9 @@ def chow_create_proposal(location, account, evidence, bellhaven_id, today):
 def loser_proposal(loser, survivor, rule, weak_tie_break, location, today):
     """A losing copy at the same address. Billing hold -> CHOW pointer only. Otherwise duplicate + Inactive."""
     account, keep = loser["account"], survivor["account"]
-    if account["duplicate_of_account"] == keep["account_id"] or account["chow_current_account"] == keep["account_id"]:
+    if account["chow_current_account"] == keep["account_id"]:
+        return None
+    if account["duplicate_of_account"] == keep["account_id"] and account["status"] == "Inactive":
         return None
     evidence = evidence_for(location, loser, survivor=keep, survivor_rule=rule, weak_tie_break=weak_tie_break,
                             sop=sop.explain(account))
@@ -206,7 +211,9 @@ def loser_proposal(loser, survivor, rule, weak_tie_break, location, today):
                     "Same address as the surviving account, and this copy has a billing hold. "
                     "It stays exactly as it is and only gets the CHOW pointer.", confidence, evidence,
                     identity=[account["account_id"], keep["account_id"]], location=location)
-    changes = change(account, "duplicate_of_account", keep["account_id"])
+    changes = {}
+    if account["duplicate_of_account"] != keep["account_id"]:
+        changes.update(change(account, "duplicate_of_account", keep["account_id"]))
     if account["status"] != "Inactive":
         changes.update(change(account, "status", "Inactive"))
     with_note(account, changes,
@@ -218,25 +225,57 @@ def loser_proposal(loser, survivor, rule, weak_tie_break, location, today):
                 confidence, evidence, identity=[account["account_id"], keep["account_id"]], location=location)
 
 
-def shared_address_proposal(account, locations, today):
-    """Two website locations resolve to one CRM account. No rule can pick; a person must."""
-    names = " and ".join(sorted(l["name"] for l in locations))
-    if account["status"] == "Needs Review":
+def review_proposal(account, title, note_text, marker, reason, evidence, identity):
+    """A person must look. Sets status to Needs Review and adds a note.
+    A billing-hold account keeps its status: it only gets the note. `marker` is the phrase in that note
+    that tells a later run this account was already flagged."""
+    held = sop.has_billing_hold(account)
+    if account["status"] == "Needs Review" or (held and marker in account["note"]):
         return None
-    changes = with_note(account, change(account, "status", "Needs Review"),
-                        f"[{today}] The Bellhaven website lists more than one community at this address: {names}.")
-    return make("NEEDS_REVIEW", f"Shared address: {account['name']}", account["account_id"], changes,
-                f"The website lists {names} at this account's address. The pipeline will not guess which one "
-                "this account is, and proposes nothing else for these locations until a person decides.",
-                "review", {"account": account, "sop": sop.explain(account),
-                           "off_site": f"Website locations at this address: {names}."},
-                identity=[account["account_id"], "shared_address", sorted(l["slug"] for l in locations)])
+    changes = {} if held else change(account, "status", "Needs Review")
+    with_note(account, changes, note_text)
+    if held:
+        reason += " This account has a billing hold, so its status is left alone and only a note is added."
+    return make("NEEDS_REVIEW", title, account["account_id"], changes, reason, "review",
+                {"account": account, "sop": sop.explain(account), **evidence}, identity=identity)
+
+
+SHARED_MARKER = "lists more than one community at this address"
+CHOW_REJECTED_MARKER = "change-of-ownership proposal for this address was rejected"
+OFF_SITE_MARKER = "Not listed on the Bellhaven website"
+
+
+def shared_address_proposal(account, locations, today):
+    """Two website locations resolve to one CRM account. No rule can pick; a person must.
+    The way out: add the decision to PINNED_MATCHES in config.py."""
+    names = " and ".join(sorted(l["name"] for l in locations))
+    return review_proposal(
+        account, f"Shared address: {account['name']}",
+        f"[{today}] The Bellhaven website {SHARED_MARKER}: {names}.", SHARED_MARKER,
+        f"The website lists {names} at this account's address. The pipeline will not guess which one this "
+        "account is. Proposals for these locations start again once PINNED_MATCHES in config.py says which "
+        "location this account belongs to.",
+        {"off_site": f"Website locations at this address: {names}."},
+        [account["account_id"], "shared_address", sorted(l["slug"] for l in locations)])
+
+
+def chow_rejected_proposal(account, location, today):
+    """The reviewer rejected the CHOW for this address, so the other copies there have no survivor to point at."""
+    return review_proposal(
+        account, f"Unresolved copy: {account['name']} ({account['parent_name'] or 'no parent'})",
+        f"[{today}] Same address as {location['name']}. A {CHOW_REJECTED_MARKER}, so this copy has no "
+        "surviving account to point at.", CHOW_REJECTED_MARKER,
+        f"Same street address as {location['name']}. The change-of-ownership proposal for that location was "
+        "rejected, so the pipeline cannot say which account survives. Flag for a rep.",
+        {"off_site": f"Website location at this address: {location['name']}."},
+        [account["account_id"], "chow_rejected", location["slug"]])
 
 
 # ---------- the decision pass ----------
 
-def build_proposals(locations, accounts, contacts, today):
-    """Returns (proposals, matched_rows). matched_rows feeds the 'All locations' tab."""
+def build_proposals(locations, accounts, contacts, today, rejected=frozenset()):
+    """Returns (proposals, matched_rows). matched_rows feeds the 'All locations' tab.
+    `rejected` is the set of fingerprints a reviewer has rejected; only the CHOW step needs it."""
     bellhaven = next((a for a in accounts if a["name"] == config.PARENT_NAME), None)
     if not bellhaven:
         raise ValueError(f"Parent account '{config.PARENT_NAME}' not found in the CRM.")
@@ -249,6 +288,10 @@ def build_proposals(locations, accounts, contacts, today):
     found, claimed_by = [], {}
     for location in locations:
         matches, lookalikes = find_matches(location, accounts, contacts_by_account)
+        # A person's decision about which account a location is (config.PINNED_MATCHES) beats the matcher.
+        pinned = config.PINNED_MATCHES.get(location["slug"])
+        matches = [m for m in matches if (m["account"]["account_id"] == pinned if pinned
+                                          else m["account"]["account_id"] not in config.PINNED_MATCHES.values())]
         found.append((location, matches, lookalikes))
         for m in matches:
             claimed_by.setdefault(m["account"]["account_id"], []).append(location)
@@ -279,16 +322,22 @@ def build_proposals(locations, accounts, contacts, today):
         losers_wait = False
 
         if account["parent_id"] == bellhaven_id:
-            if fixes:
-                proposals.append(update_proposal(location, account, fixes, evidence, today))
+            for field, fix in fixes.items():
+                proposals.append(update_proposal(location, account, field, fix, evidence, today))
         elif sop.plan_parent_change(account) == "reparent":
             proposals.append(reparent_proposal(location, account, fixes, evidence,
                                                "medium" if weak_tie_break else "high", bellhaven_id, today))
         else:
-            proposals.append(chow_create_proposal(location, account, evidence, bellhaven_id, today))
+            chow = chow_create_proposal(location, account, evidence, bellhaven_id, today)
+            proposals.append(chow)
             # The real survivor will be the NEW account. Other copies wait for it, so no pointer
             # ever lands on an old record. They are proposed on the run after this one is approved.
             losers_wait = True
+            if chow["fingerprint"] in rejected:      # it never will be approved: send the other copies to a person
+                for other in candidates:
+                    if other is not survivor:
+                        proposals.append(chow_rejected_proposal(other["account"], location, today))
+                proposals = [p for p in proposals if p]
 
         for loser in matches:
             if loser is not survivor and not losers_wait:
@@ -325,14 +374,15 @@ def off_site_proposals(accounts, claimed, bellhaven_id, today):
                     "off_site": "Not found on any page of the Bellhaven website in this run."}
 
         if not successors:
-            changes = with_note(account, change(account, "status", "Needs Review"),
-                                f"[{today}] Not listed on the Bellhaven website. New owner unknown. "
-                                "Parent left in place until ownership is confirmed.")
-            proposals.append(make(
-                "NEEDS_REVIEW", f"No longer on the website: {account['name']}", account["account_id"], changes,
+            proposal = review_proposal(
+                account, f"No longer on the website: {account['name']}",
+                f"[{today}] {OFF_SITE_MARKER}. New owner unknown. Parent left in place until ownership is confirmed.",
+                OFF_SITE_MARKER,
                 "Under the Bellhaven parent, but the website no longer lists it. No other live account sits at "
-                "this address, so the new owner is unknown. Flag for a rep to confirm.", "review", evidence,
-                identity=[account["account_id"], "off_site"]))
+                "this address, so the new owner is unknown. Flag for a rep to confirm.",
+                {"off_site": evidence["off_site"]}, [account["account_id"], "off_site"])
+            if proposal:
+                proposals.append(proposal)
             continue
 
         successor = sorted(successors, key=lambda a: (not a["parent_id"], a["account_id"]))[0]
@@ -355,3 +405,19 @@ def off_site_proposals(accounts, claimed, bellhaven_id, today):
                 f"Gone from the Bellhaven website, and {where}. " + sop.explain(account), "medium", evidence,
                 identity=identity))
     return proposals
+
+
+def is_in_crm(proposal, accounts):
+    """Does today's CRM already show everything this stored proposal would write? (Notes are not compared.)
+    Used to confirm a write whose read-back failed, and never to confirm a partial one."""
+    body, by_id = proposal["body"], {a["account_id"]: a for a in accounts}
+    wanted = {field: c["to"] for field, c in body["changes"].items() if field != "note"}
+    if body["type"] == "CREATE":
+        return any(a["parent_id"] == wanted["parent_id"] and a["name"] == wanted["name"] and a["billing_street"]
+                   and place(a) == address_key(wanted["billing_street"], wanted["billing_state"], wanted["billing_zip"])
+                   for a in accounts)
+    old = by_id.get(body["target_account_id"])
+    if body["type"] == "CHOW_CREATE":
+        new_id = (proposal["result"] or {}).get("new_account_id")
+        return bool(old and new_id and new_id in by_id and old["chow_current_account"] == new_id)
+    return bool(old and wanted and all(old.get(field) == value for field, value in wanted.items()))

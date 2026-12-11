@@ -27,11 +27,13 @@ def run(db=None, crm=None, fetch=scrape.http_fetch, today=None):
         accounts = [clean_row(a) for a in crm.list_accounts()]
         contacts = [clean_row(c) for c in crm.list_contacts()]
         proposals, matched_rows = propose.build_proposals(locations, accounts, contacts,
-                                                          today or date.today().isoformat())
+                                                          today or date.today().isoformat(),
+                                                          rejected=store.rejected_fingerprints(db))
     except Exception as error:                       # site down, CRM down, layout changed, bad data: all abort
         store.record_failed_run(db, f"{type(error).__name__}: {error}")
         raise RunAborted(f"{type(error).__name__}: {error}") from error
-    return store.save_run(db, proposals, matched_rows, len(locations), len(accounts), facts)
+    return store.save_run(db, proposals, matched_rows, len(locations), len(accounts), facts,
+                          is_in_crm=lambda proposal: propose.is_in_crm(proposal, accounts))
 
 
 if __name__ == "__main__":

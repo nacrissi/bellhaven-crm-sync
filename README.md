@@ -42,13 +42,13 @@ facility sitting under a prior owner, or under no parent, gets found.
 
 | Type | When | What is written on approve |
 |---|---|---|
-| Fix fields | Matched, but name, zip or care type is out of date | PATCH the fields, note the old values |
+| Fix fields | Matched, but name, zip or care type is out of date. One card per field, so one can be rejected without the other. | PATCH the field, note the old value |
 | Re-parent | Matched, wrong parent, **no billing hold** | PATCH `parent_id` (plus any field fixes) |
 | CHOW: new account + pointer | Matched, wrong parent, **billing hold** | POST a new account under Bellhaven, then PATCH only `chow_current_account` on the old one |
 | CHOW: pointer only | Billing hold, and the right account already exists | PATCH only `chow_current_account` |
 | New account | On the website, no account at that address | POST under the Bellhaven parent |
 | Duplicate | A second copy at the same address | PATCH `duplicate_of_account`, status `Inactive`, note |
-| Needs review | Under the Bellhaven parent, gone from the website, no live successor found. Or two website locations share one account's address. | PATCH status `Needs Review`, note. Parent kept. |
+| Needs review | Under the Bellhaven parent, gone from the website, no live successor found. Or two website locations share one account's address. | PATCH status `Needs Review`, note. Parent kept. An account with a billing hold gets the note only. |
 
 Clean matches produce no proposal. They are listed on the "All 35 locations" tab.
 
@@ -62,9 +62,9 @@ write time on a fresh copy of the account**, so a hold that appears between prop
 
 ### Choosing which duplicate survives
 
-In order: already under the Bellhaven parent → has no billing hold (so it can be moved) → has billing history
-or contacts → phone or administrator matches the website → sits under the most recent prior owner the About
-page names → is Active → lowest id. The rules are one list in `propose.py` (`survivor_rules`).
+In order: already under the Bellhaven parent → is Active → has no billing hold (so it can be moved) → has
+billing history or contacts → phone or administrator matches the website → sits under the most recent prior
+owner the About page names → lowest id. The rules are one list in `propose.py` (`survivor_rules`).
 The card says which rule decided, and flags the pick when only a late tie-break separated the copies.
 A losing copy with a billing hold is never marked duplicate; it gets a CHOW pointer.
 
@@ -74,6 +74,7 @@ A losing copy with a billing hold is never marked duplicate; it gets a CHOW poin
 - **Under Bellhaven, gone from the website, no other account at the address:** `Needs Review` with a note, parent kept. The website proves the facility left Bellhaven's list. It does not say who owns it now, so I flag it for a rep and do not guess.
 - **Under Bellhaven, gone from the website, another operator's account at the same address:** ownership moved, and the new owner's account already exists. With a billing hold, the old account gets a CHOW pointer to that existing account and no new account is created. Without a hold, the SOP would allow a direct re-parent, but that would leave two accounts for one facility under the new owner. So the Bellhaven copy is marked duplicate of the existing account. This snapshot has only the billing-hold case (Sandusky).
 - **A tie-break is labeled as a tie-break.** At one address (Kettering) three copies exist, none under Bellhaven, with no billing history, contacts, or phone match to separate them. The pick falls to the About page's acquisition order. Those cards are marked medium confidence and say why.
+- **Two website locations at one address go to a person.** The pipeline will not guess which location an account is. The reviewer records the answer in `PINNED_MATCHES` in `config.py`, and proposals for both locations start again on the next run.
 - **Street formatting is not a fix.** `Rd` vs `Road` is noise, so it is not proposed.
 - **A PO Box is left alone.** The CRM has one address field and it is the billing street. One account (Ashtabula) holds a PO Box while the website shows a street address. Overwriting it could redirect billing mail, so I leave it and flag it here.
 - **Care type:** the website can list two offerings and the CRM holds one. A change is proposed only when the CRM value is not among the site's offerings. Two locations (Findlay, Erie) list a second offering the CRM field cannot hold.
@@ -82,10 +83,14 @@ A losing copy with a billing hold is never marked duplicate; it gets a CHOW poin
 
 ## Safe to run daily
 
-- **Decided means decided.** Each proposal has a fingerprint built from what makes it that decision (for a re-parent: the account and the new parent; for a new account: the address). A rejected fingerprint is never asked again, even if wording, evidence or an unrelated field changes.
+- **Decided means decided.** Each proposal has a fingerprint built from what makes it that decision (for a re-parent: the account and the new parent; for a field fix: the account, the field and the new value; for a new account: the address and the name). A rejected fingerprint is never asked again, even if wording, evidence or an unrelated field changes.
 - **Applied changes disappear on their own**, because the CRM then agrees with the website. If an applied change later shows up again, the CRM has drifted back, so it is re-opened and labeled as such.
 - **Open items stay honest.** A proposal that failed, or went stale because someone edited the account, returns to the queue on the next run with fresh "before" values. A proposal the pipeline stops raising is marked superseded, and comes back if the facts return.
-- **A double-click cannot write twice.** Approve first claims the proposal in one atomic database update. The second click loses.
+- **A double-click cannot write twice.** Approve first claims the proposal in one atomic database update. The second click loses. A daily run that lands in the middle of an approve leaves that proposal alone.
+- **A stuck approve is visible.** If the app stops mid-write, the card stays in the queue marked as unfinished, with a "Release for retry" button. A retry is safe: creates check the address first.
+- **A partial write never counts as applied.** A failed proposal is confirmed by the next run only when the CRM shows every value it would have written. Otherwise whatever is still off is proposed again.
+- **A rejected CHOW does not strand the other copies.** They go to a person as Needs Review.
+- **A note added by someone else is kept.** The pipeline's note line is added to whatever note the account holds at write time.
 - **A broken run proposes nothing.** If the site returns nothing, fewer locations than the directory claims, far fewer than the last good run, a page it cannot read, or the CRM does not answer, the run is logged as aborted and the queue is left alone. An outage must not read as "29 facilities closed".
 - **Stale guard.** Before a write, the account is re-read. If any "before" value moved, the write is refused. A duplicate or CHOW pointer is also refused if the account it would point at has itself gone inactive or points elsewhere.
 - **Pointers only land on live accounts.** When a location's account needs the two-step CHOW change, other copies at that address wait a run, so nothing ever points at an old record.

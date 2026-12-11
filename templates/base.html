@@ -44,7 +44,7 @@
 <header>
   <h1>Bellhaven CRM sync</h1>
   <nav>
-    <a href="{{ url_for('queue') }}" class="{{ 'on' if page=='queue' }}">Review queue ({{ counts.get('pending',0) + counts.get('failed',0) }})</a>
+    <a href="{{ url_for('queue') }}" class="{{ 'on' if page=='queue' }}">Review queue ({{ counts.get('pending',0) + counts.get('failed',0) + counts.get('applying',0) }})</a>
     <a href="{{ url_for('matched') }}" class="{{ 'on' if page=='matched' }}">All {{ run.site_count if run and run.site_count else "" }} locations</a>
     <a href="{{ url_for('history') }}" class="{{ 'on' if page=='history' }}">History and audit log ({{ counts.get('applied',0) + counts.get('rejected',0) }})</a>
   </nav>

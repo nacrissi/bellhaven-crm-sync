@@ -557,3 +557,122 @@ def test_app_survives_null_money_and_keeps_the_token_out_of_the_page(client, crm
     assert page.status_code == 200 and b"bh_SECRET_TOKEN" not in page.data
     link = client.get("/crm/ABC123")
     assert link.status_code == 302 and link.headers["Location"].endswith("/crm/bh_SECRET_TOKEN/accounts/ABC123")
+
+
+# ---------- round three: what the fixes themselves opened, found on the confirmation pass ----------
+
+def test_daily_run_does_not_hand_out_a_proposal_whose_approve_is_in_flight(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    create = pending(db, "New account: Bellhaven of Batavia")
+    assert store.claim(db, create["id"])                         # an approve has started and not finished
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    assert store.get_proposal(db, create["id"])["status"] == "applying"
+    with pytest.raises(apply.ApplyError, match="in flight"):
+        apply.apply_proposal(db, crm, create["id"])
+    assert crm.writes == []
+
+
+def test_stuck_approve_is_visible_and_can_be_released(client, crm):
+    db, token = store.connect(), {"token": review_app.FORM_TOKEN}
+    create = pending(db, "New account: Bellhaven of Batavia")
+    store.claim(db, create["id"])                                # the app died mid-write
+    queue = client.get("/").data
+    assert b"Release for retry" in queue and queue.count(b'class="approve"') == 27
+    client.post(f"/proposal/{create['id']}/release", data=token)
+    assert store.get_proposal(db, create["id"])["status"] == "failed"
+    client.post(f"/proposal/{create['id']}/approve", data=token)
+    assert [w[0] for w in crm.writes] == ["POST"]
+
+
+def test_partial_write_is_never_confirmed_as_applied(db, crm):
+    """The API keeps the duplicate pointer but drops the status. The copy must come back, not count as done."""
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    dup = pending(db, "Duplicate: Kettering Care Centre")
+    real_update = crm.update_account
+    crm.update_account = lambda account_id, fields: real_update(
+        account_id, {f: v for f, v in fields.items() if f != "status"})
+    with pytest.raises(apply.ApplyError, match="read-back differs"):
+        apply.apply_proposal(db, crm, dup["id"])
+    crm.update_account = real_update
+    assert crm.get_account(dup["target_account_id"])["status"] == "Active"
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-12")
+    again = store.get_proposal(db, dup["id"])
+    assert again["status"] == "pending" and list(again["body"]["changes"]) == ["status", "note"]
+    apply.apply_proposal(db, crm, dup["id"])
+    assert crm.get_account(dup["target_account_id"])["status"] == "Inactive"
+
+
+def test_rejecting_a_chow_sends_the_other_copy_to_a_person_without_touching_its_status(db, crm):
+    tiffin = crm.by_name("Bellhaven of Tiffin")
+    crm.accounts["CLONE1"] = {**tiffin, "account_id": "CLONE1", "name": "Tiffin Care (old copy)"}
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    store.decide(db, pending(db, "CHOW: new Bellhaven account for Bellhaven of Tiffin")["id"], "rejected", "no")
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-12")
+    review = pending(db, "Unresolved copy")
+    assert review["type"] == "NEEDS_REVIEW" and list(review["body"]["changes"]) == ["note"]    # billing hold: note only
+    apply.apply_proposal(db, crm, review["id"])
+    other = crm.get_account(review["target_account_id"])
+    assert other["status"] == "Active" and other["parent_id"] == tiffin["parent_id"]
+    summary = run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-13")
+    assert summary["new"] == 0 and summary["reopened"] == 0
+
+
+def test_shared_address_is_resolved_by_pinning_the_location(crm, monkeypatch):
+    locations, _ = scrape.scrape(fixture_fetch)
+    portsmouth = next(l for l in locations if l["name"] == "Bellhaven of Portsmouth")
+    locations.append({**portsmouth, "slug": "bellhaven-portsmouth-annex", "name": "Bellhaven Portsmouth Annex"})
+    account_id = crm.by_name("Bellhaven of Portsmouth")["account_id"]
+    monkeypatch.setattr(config, "PINNED_MATCHES", {portsmouth["slug"]: account_id})
+    proposals, _ = propose.build_proposals(locations, crm.list_accounts(), crm.list_contacts(), TODAY)
+    assert [p["title"] for p in proposals if p["target_account_id"] == account_id] == ["Fix billing_zip: Bellhaven of Portsmouth"]
+    assert [p["title"] for p in proposals if p["type"] == "CREATE" and "Annex" in p["title"]] == ["New account: Bellhaven Portsmouth Annex"]
+
+
+def test_rejected_fix_does_not_ride_back_in_with_a_different_fix(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    rename = pending(db, "Riverbend Manor")
+    store.decide(db, rename["id"], "rejected", "client prefers the old name")
+    crm.accounts[rename["target_account_id"]]["care_type"] = "Hospice"          # a second difference appears
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-12")
+    about = [p for p in store.list_proposals(db, ["pending"]) if p["target_account_id"] == rename["target_account_id"]]
+    assert [list(p["body"]["changes"]) for p in about] == [["care_type", "note"]]
+
+
+def test_rejected_create_does_not_block_a_different_community_at_that_address(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    store.decide(db, pending(db, "New account: Bellhaven of Batavia")["id"], "rejected", "not a customer")
+    locations, facts = scrape.scrape(fixture_fetch)
+    next(l for l in locations if l["slug"] == "bellhaven-of-batavia")["name"] = "Harbor Lights Memory Care"
+    proposals, matched = propose.build_proposals(locations, crm.list_accounts(), crm.list_contacts(), "2026-12-12")
+    store.save_run(db, proposals, matched, 35, 121, facts)
+    assert pending(db, "New account: Harbor Lights Memory Care")["status"] == "pending"
+
+
+def test_inactive_placeholder_does_not_beat_the_live_account(crm):
+    tiffin = crm.by_name("Bellhaven of Tiffin")
+    crm.accounts["PLACEHOLDER"] = {**tiffin, "account_id": "PLACEHOLDER", "name": "DO NOT USE", "parent_id": "",
+                                   "parent_name": "", "status": "Inactive", "lifetime_revenue": 0, "outstanding_ar": 0}
+    _, proposals, _ = build(crm)
+    chow = next(p for p in proposals if p["type"] == "CHOW_CREATE" and "Tiffin" in p["title"])
+    assert chow["target_account_id"] == tiffin["account_id"]
+    assert not any(p["target_account_id"] == "PLACEHOLDER" and p["type"] in ("REPARENT", "UPDATE") for p in proposals)
+
+
+def test_note_added_by_a_rep_before_approval_is_kept(db, crm):
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today=TODAY)
+    rename = pending(db, "Riverbend Manor")
+    crm.accounts[rename["target_account_id"]]["note"] = "Rep: called the facility 12/11."
+    apply.apply_proposal(db, crm, rename["id"])
+    note = crm.get_account(rename["target_account_id"])["note"]
+    assert note.startswith("Rep: called the facility 12/11.") and "Updated from the Bellhaven website" in note
+
+
+def test_rejecting_a_reopened_proposal_keeps_that_it_was_once_applied(client, crm):
+    db, token = store.connect(), {"token": review_app.FORM_TOKEN}
+    review = pending(db, "Alliance")
+    client.post(f"/proposal/{review['id']}/approve", data=token)
+    crm.accounts[review["target_account_id"]]["status"] = "Active"
+    run_daily.run(db=db, crm=crm, fetch=fixture_fetch, today="2026-12-14")
+    client.post(f"/proposal/{review['id']}/reject", data={**token, "note": "rep says leave it"})
+    note = store.get_proposal(db, review["id"])["decision_note"]
+    assert "this was applied on" in note and "rep says leave it" in note

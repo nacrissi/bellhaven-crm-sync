@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 #   applied    approved and written to the CRM
 #   rejected   reviewer said no. Never proposed again.
 #   superseded the pipeline stopped proposing it before anyone decided
-OPEN = ("pending", "applying", "failed")
+OPEN = ("pending", "failed")           # a run may refresh or retire these. It never touches 'applying'.
 
 
 def now():
@@ -56,16 +56,17 @@ def record_failed_run(db, message):
     db.commit()
 
 
-def save_run(db, proposals, matched_rows, site_count, account_count, facts):
+def save_run(db, proposals, matched_rows, site_count, account_count, facts, is_in_crm=lambda proposal: False):
     """Store one pipeline run. Returns a summary dict.
 
     For each proposal built today:
       - never seen                     -> queued as pending
       - rejected before                -> skipped. A rejected decision is never asked again.
       - applied before, proposed again -> re-opened: the CRM no longer agrees with what was applied
+      - an approve is in flight        -> left alone. A run must never hand it out a second time.
       - open or superseded             -> pending, with today's evidence and "before" values
     Open proposals that were NOT built today:
-      - a write was sent and succeeded -> applied (the CRM now agrees; only the read-back had failed)
+      - a write was sent, and the CRM now shows every value it would write -> applied
       - otherwise                      -> superseded (the facts behind it changed)
     """
     cursor = db.execute("INSERT INTO runs (started_at, status) VALUES (?, 'running')", (now(),))
@@ -83,6 +84,8 @@ def save_run(db, proposals, matched_rows, site_count, account_count, facts):
         elif existing["status"] == "rejected":
             skipped += 1
             db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
+        elif existing["status"] == "applying":
+            db.execute("UPDATE proposals SET last_seen_run=? WHERE id=?", (run_id, existing["id"]))
         else:
             note = None
             if existing["status"] == "applied":
@@ -92,13 +95,16 @@ def save_run(db, proposals, matched_rows, site_count, account_count, facts):
                        "WHERE id=?", (proposal["title"], json.dumps(proposal), note, run_id, existing["id"]))
 
     marks = ",".join("?" * len(OPEN))
-    for row in db.execute(f"SELECT id FROM proposals WHERE status IN ({marks}) AND last_seen_run<?",
+    for row in db.execute(f"SELECT * FROM proposals WHERE status IN ({marks}) AND last_seen_run<?",
                           (*OPEN, run_id)).fetchall():
-        last_write = db.execute("SELECT ok FROM audit_log WHERE proposal_id=? ORDER BY id DESC LIMIT 1",
-                                (row["id"],)).fetchone()
-        if last_write and last_write["ok"]:
+        wrote = db.execute("SELECT 1 FROM audit_log WHERE proposal_id=? AND ok=1", (row["id"],)).fetchone()
+        if wrote and is_in_crm(load(row)):
             db.execute("UPDATE proposals SET status='applied', decided_at=?, decision_note=? WHERE id=?",
                        (now(), "Confirmed by the next run: the write landed and the CRM now agrees.", row["id"]))
+        elif wrote:
+            db.execute("UPDATE proposals SET status='superseded', decided_at=?, decision_note=? WHERE id=?",
+                       (now(), "A write was sent, but the CRM does not show all of it. See the audit log. "
+                               "Anything still off is proposed again.", row["id"]))
         else:
             db.execute("UPDATE proposals SET status='superseded' WHERE id=?", (row["id"],))
 
@@ -135,6 +141,20 @@ def claim(db, proposal_id):
                         (proposal_id,))
     db.commit()
     return cursor.rowcount == 1
+
+
+def release(db, proposal_id):
+    """A reviewer frees a proposal stuck in 'applying' (the app stopped mid-write). It goes back to the queue
+    as failed. A retry is safe: creates check the address first, and a two-step change keeps its progress."""
+    cursor = db.execute("UPDATE proposals SET status='failed', decision_note=? WHERE id=? AND status='applying'",
+                        ("Released by the reviewer after an approve did not finish. Check the audit log, "
+                         "then approve again or run the pipeline.", proposal_id))
+    db.commit()
+    return cursor.rowcount == 1
+
+
+def rejected_fingerprints(db):
+    return frozenset(r["fingerprint"] for r in db.execute("SELECT fingerprint FROM proposals WHERE status='rejected'"))
 
 
 def decide(db, proposal_id, status, note="", result=None):
